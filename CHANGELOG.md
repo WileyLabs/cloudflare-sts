@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
 ### Added
 - `POST /oauth/token`: RFC 8693 token exchange (form-encoded `subject_token` → access token), same verification, policy matching, replay protection and audit as `/token`. `scope` is comma-separated (permission names contain spaces); errors follow RFC 6749 §5.2 (`invalid_grant`, `invalid_scope`, `invalid_request`).
 - `POST /oauth/revoke`: RFC 7009 revocation by token holder (only `sts/*` tokens are deleted; always `200`).
@@ -26,3 +28,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reference GitHub Actions workflows under `.github/workflows/` for forks (disabled on upstream).
 
 [0.0.1]: https://github.com/WileyLabs/cloudflare-sts/releases/tag/v0.0.1
+[0.1.0]: https://github.com/WileyLabs/cloudflare-sts/releases/tag/v0.1.0
