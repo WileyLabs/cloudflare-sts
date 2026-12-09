@@ -11,7 +11,7 @@
 ```yaml
 permissions: { id-token: write, contents: read }
 steps:
-  - uses: WileyLabs/cloudflare-sts/action@v0.0.1
+  - uses: WileyLabs/cloudflare-sts/action@v0.1.0
     with: { ttl-seconds: 300 }
 ```
 
