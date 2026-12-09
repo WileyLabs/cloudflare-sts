@@ -48,6 +48,8 @@ npm test && npx wrangler deploy
 
 Parent token: create in the Cloudflare dashboard only (API/Terraform cannot create tokens that manage other tokens). It must hold the union of every rule’s permissions.
 
+> **Blast radius:** a token able to mint other tokens (`API Tokens: Edit`) can mint anything up to its own permissions. Treat the parent as incident-grade: keep it only in Secrets Store, grant only the union of rule permissions (no more), rotate it regularly, and never log it or the minted secrets. Narrow each rule with `claims` (e.g. pin `job_workflow_ref` to `@refs/heads/main`) so one compromised caller cannot reach the whole union.
+
 ## CI/CD
 
 Workflows under [`.github/workflows/`](./.github/workflows/) are **reference for forks** (Actions are disabled on this upstream). See **[docs/ci.md](./docs/ci.md)**. Locally: `npm test` && `npm run verify:policy`.
@@ -69,6 +71,9 @@ Each OIDC JWT is single-use; request a fresh one for `/token` and `/revoke`. Cur
 | | |
 |-|-|
 | `POST /token` | Bearer JWT; optional `{ ttl_seconds, permissions }` → `{ id, token, expires_on, rule }` |
+| `POST /oauth/token` | RFC 8693 token exchange (form body: `grant_type`, `subject_token`, optional `scope` (comma-separated), `expires_in`) → `{ access_token, issued_token_type, token_type, expires_in, … }` |
+| `POST /oauth/revoke` | RFC 7009: `token=<minted token>` → always `200` (only `sts/*` tokens are deleted) |
+| `GET /health/live`, `/health/ready`, `/.well-known/oauth-authorization-server` | liveness, readiness (parent secret readable), RFC 8414 metadata |
 | `POST /revoke` | Fresh JWT + `{ token_id }` → `{ revoked: true, id }` (same issuer+subject) |
 | Errors | `{ "error": "<code>" }` — [docs/api.md](./docs/api.md) |
 
