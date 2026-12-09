@@ -20,6 +20,10 @@ export { glob, findRule, ttlFor, HttpError };
 
 const API = 'https://api.cloudflare.com/client/v4';
 const MAX_BODY = 1024;
+const MAX_EXCHANGE_BODY = 16384; // form body carries the subject JWT
+const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
+const JWT_TOKEN_TYPES = ['urn:ietf:params:oauth:token-type:jwt', 'urn:ietf:params:oauth:token-type:id_token'];
 const RETENTION_DAYS = 90;
 const PAGE_SIZE = 200;
 const DENIAL_PAGE_SIZE = 100;
@@ -54,6 +58,26 @@ const PAGE_HEADERS = {
 const API_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 const log = (o) => console.log(JSON.stringify(o));
+
+// RFC 6749 §5.2 / RFC 8693 error responses for /oauth/*: standard `error` code, our internal code in `error_description`.
+// 429 and 5xx keep their status and code.
+const OAUTH_ERRORS = {
+  invalid_ttl: 'invalid_request',
+  invalid_permissions: 'invalid_scope',
+  narrowing_unsupported: 'invalid_scope',
+  permission_not_allowed: 'invalid_scope',
+  token_invalid: 'invalid_grant',
+  token_replayed: 'invalid_grant',
+  unknown_issuer: 'invalid_grant',
+  no_matching_rule: 'invalid_grant',
+  forbidden: 'invalid_grant',
+  body_too_large: 'invalid_request'
+};
+function oauthError(e) {
+  if (e.status >= 429 || e.code === 'not_found' || e.code === 'access_required') return { status: e.status, body: { error: e.code } };
+  const error = OAUTH_ERRORS[e.code] ?? e.code;
+  return { status: e.status === 413 ? 413 : 400, body: error === e.code ? { error } : { error, error_description: e.code } };
+}
 
 async function sha(s) {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
@@ -205,8 +229,8 @@ export function createWorker(rawPolicy) {
   }
 
   // Reads a small request body without buffering more than MAX_BODY bytes (also when there is no content-length).
-  async function readBody(request) {
-    ensure(Number(request.headers.get('content-length') ?? 0) <= MAX_BODY, 413, 'body_too_large');
+  async function readBody(request, max = MAX_BODY) {
+    ensure(Number(request.headers.get('content-length') ?? 0) <= max, 413, 'body_too_large');
     if (!request.body) return '';
     const reader = request.body.getReader();
     const decoder = new TextDecoder();
@@ -216,7 +240,7 @@ export function createWorker(rawPolicy) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY) {
+      if (size > max) {
         await reader.cancel();
         throw new HttpError(413, 'body_too_large');
       }
@@ -243,6 +267,11 @@ export function createWorker(rawPolicy) {
   // Body of POST /token: optional ttl_seconds and optional permissions (names) to narrow the rule's grants.
   async function readTokenRequest(request) {
     const { ttl_seconds: ttl, permissions } = await readJson(request, ['ttl_seconds', 'permissions']);
+    return validateGrantParams(ttl, permissions);
+  }
+
+  // Shared by /token (JSON) and /oauth/token (form): requested ttl and permission names.
+  function validateGrantParams(ttl, permissions) {
     ensure(ttl === undefined || (Number.isInteger(ttl) && ttl >= MIN_TTL && ttl <= MAX_TTL), 400, 'invalid_ttl');
     const validNames = Array.isArray(permissions) && permissions.length > 0 && permissions.length <= 32 && permissions.every((p) => typeof p === 'string' && p.length > 0 && p.length <= 128);
     ensure(permissions === undefined || validNames, 400, 'invalid_permissions');
@@ -367,11 +396,16 @@ export function createWorker(rawPolicy) {
   }
 
   // Shared by /token and /revoke: header -> per-IP limit -> JWT -> per-subject limit -> rule.
-  async function authenticate(request, env, ctx) {
-    const auth = request.headers.get('Authorization') ?? '';
-    ensure(auth.startsWith('Bearer '), 401, 'auth_header_missing');
+  // `subjectToken` (RFC 8693 form body) replaces the Authorization header.
+  async function authenticate(request, env, ctx, subjectToken) {
+    let raw = subjectToken;
+    if (raw === undefined) {
+      const auth = request.headers.get('Authorization') ?? '';
+      ensure(auth.startsWith('Bearer '), 401, 'auth_header_missing');
+      raw = auth.slice(7).trim();
+    }
     await limit(env, `ip:${request.headers.get('cf-connecting-ip') ?? 'unknown'}`);
-    const verified = await verifyCaller(auth.slice(7).trim(), issuerMap, policy.audience, jwks);
+    const verified = await verifyCaller(raw, issuerMap, policy.audience, jwks);
     ctx.claims = verified.claims;
     await limit(env, `sub:${verified.iss}:${verified.claims.sub}`);
     const type = verified.entry.type;
@@ -380,9 +414,39 @@ export function createWorker(rawPolicy) {
     return { ...verified, rule };
   }
 
-  async function handleToken(request, env, ctx) {
-    const { iss, claims, rule, replay, exp, entry } = await authenticate(request, env, ctx);
-    const { ttl: requestedTtl, permissions } = await readTokenRequest(request);
+  // RFC 8693 request (application/x-www-form-urlencoded) for POST /oauth/token.
+  // `scope` (comma-separated permission names: Cloudflare names contain spaces, e.g. "DNS Write") narrows grants;
+  // `expires_in` maps to ttl_seconds.
+  async function readExchangeRequest(request) {
+    ensure((request.headers.get('content-type') ?? '').startsWith('application/x-www-form-urlencoded'), 400, 'invalid_request');
+    const form = new URLSearchParams(await readBody(request, MAX_EXCHANGE_BODY));
+    const one = (k) => {
+      const all = form.getAll(k);
+      ensure(all.length <= 1, 400, 'invalid_request');
+      return all[0];
+    };
+    const known = ['grant_type', 'subject_token', 'subject_token_type', 'requested_token_type', 'scope', 'expires_in'];
+    ensure([...form.keys()].every((k) => known.includes(k)), 400, 'invalid_request');
+    ensure(one('grant_type') === TOKEN_EXCHANGE_GRANT, 400, 'unsupported_grant_type');
+    const subject = one('subject_token');
+    ensure(subject, 400, 'invalid_request');
+    const subjectType = one('subject_token_type');
+    ensure(subjectType === undefined || JWT_TOKEN_TYPES.includes(subjectType), 400, 'invalid_request');
+    const requested = one('requested_token_type');
+    ensure(requested === undefined || requested === ACCESS_TOKEN_TYPE, 400, 'invalid_request');
+    const scope = one('scope');
+    const expiresIn = one('expires_in');
+    return {
+      subject,
+      ttl: expiresIn === undefined ? undefined : /^\d+$/.test(expiresIn) ? Number(expiresIn) : NaN,
+      permissions: scope === undefined ? undefined : scope.split(',').map((s) => s.trim()).filter(Boolean)
+    };
+  }
+
+  async function handleToken(request, env, ctx, exchange = false) {
+    const req = exchange ? await readExchangeRequest(request) : null;
+    const { iss, claims, rule, replay, exp, entry } = await authenticate(request, env, ctx, req?.subject);
+    const { ttl: requestedTtl, permissions } = req ? validateGrantParams(req.ttl, req.permissions) : await readTokenRequest(request);
     let ttl;
     try {
       ttl = ttlFor(rule, requestedTtl);
@@ -395,6 +459,13 @@ export function createWorker(rawPolicy) {
     const { t, granted } = await mint(env, rule, iss, claims.sub, ttl, permissions);
     await record(env, request, rule, iss, claims, ttl, t, granted);
     log({ evt: 'mint', sub: claims.sub, repository: claims.repository ?? claims.email, rule: rule.id, ttl, cf_token_id: t.id, ray: request.headers.get('cf-ray') });
+    if (exchange) {
+      const expiresIn = Math.max(0, Math.round((Date.parse(t.expires_on) - Date.now()) / 1000));
+      return Response.json(
+        { access_token: t.value, issued_token_type: ACCESS_TOKEN_TYPE, token_type: 'Bearer', expires_in: expiresIn, id: t.id, expires_on: t.expires_on, rule: rule.id },
+        { headers: API_HEADERS }
+      );
+    }
     return Response.json({ id: t.id, token: t.value, expires_on: t.expires_on, rule: rule.id }, { headers: API_HEADERS });
   }
 
@@ -419,6 +490,56 @@ export function createWorker(rawPolicy) {
     return Response.json({ revoked: true, id }, { headers: API_HEADERS });
   }
 
+  // RFC 7009: holding the token is the proof. Always 200 with no body, whether the token was revoked,
+  // was already gone, or is not an sts/* token (never delete the parent or foreign tokens).
+  async function handleOauthRevoke(request, env) {
+    ensure((request.headers.get('content-type') ?? '').startsWith('application/x-www-form-urlencoded'), 400, 'invalid_request');
+    const form = new URLSearchParams(await readBody(request));
+    const tokens = form.getAll('token');
+    ensure(tokens.length === 1 && tokens[0] && [...form.keys()].every((k) => k === 'token' || k === 'token_type_hint'), 400, 'invalid_request');
+    const hint = form.get('token_type_hint');
+    ensure(hint === null || hint === 'access_token', 400, 'invalid_request');
+    // Own bucket: revoke traffic from an IP must not throttle that IP's minting.
+    await limit(env, `revoke-ip:${request.headers.get('cf-connecting-ip') ?? 'unknown'}`);
+
+    const ray = request.headers.get('cf-ray');
+    let id;
+    try {
+      const res = await fetch(`${API}/accounts/${env.CF_ACCOUNT_ID}/tokens/verify`, { headers: { Authorization: `Bearer ${tokens[0]}` } });
+      const body = await res.json();
+      if (res.ok && body?.success === true && body.result?.status === 'active') id = body.result.id;
+    } catch (e) {
+      console.error(JSON.stringify({ evt: 'cf_error', path: 'tokens/verify', reason: 'transport', msg: e?.message }));
+      throw new HttpError(502, 'cloudflare_error');
+    }
+    if (!HEX32.test(id ?? '')) {
+      log({ evt: 'oauth_revoke', outcome: 'invalid', ray });
+      return new Response(null, { status: 200, headers: API_HEADERS });
+    }
+    const path = `/accounts/${env.CF_ACCOUNT_ID}/tokens/${id}`;
+    const info = await cf(env, path, undefined, { allow404: true });
+    if (!info || !String(info.name ?? '').startsWith('sts/') || !STS_NAME.test(info.name)) {
+      log({ evt: 'oauth_revoke', outcome: 'not_minted', cf_token_id: id, ray });
+      return new Response(null, { status: 200, headers: API_HEADERS });
+    }
+    await cf(env, path, { method: 'DELETE' }, { allow404: true });
+    if (env.DB) await markRevoked(env, id);
+    log({ evt: 'oauth_revoke', outcome: 'revoked', cf_token_id: id, ray });
+    return new Response(null, { status: 200, headers: API_HEADERS });
+  }
+
+  // Liveness: bindings present. Readiness: also that the parent secret can be read (does not call Cloudflare).
+  async function handleReady(env) {
+    // Answered directly (not thrown) so probes do not show up as `deny` log lines.
+    let ready = false;
+    try {
+      ready = Boolean(env.CF_ACCOUNT_ID && env.RATE_LIMIT && env.DB && (await env.CF_PARENT_TOKEN.get()));
+    } catch (e) {
+      console.error(JSON.stringify({ evt: 'unready', msg: e?.message }));
+    }
+    return Response.json(ready ? { status: 'ready' } : { error: 'unready' }, { status: ready ? 200 : 503, headers: API_HEADERS });
+  }
+
   // Dashboard data endpoints: same access gate and per-IP limit.
   const DASHBOARD_API = { '/api/mints': listMints, '/api/denials': listDenials, '/api/stats': stats, '/api/policy': policyView, '/api/cleanup': cleanupPreview, '/api/cleanup/trend': cleanupTrend };
 
@@ -440,6 +561,23 @@ export function createWorker(rawPolicy) {
       return Response.json(await cleanupExpired(env), { headers: API_HEADERS });
     }
     if (request.method === 'POST' && url.pathname === '/token') return handleToken(request, env, ctx);
+    if (request.method === 'POST' && url.pathname === '/oauth/token') return handleToken(request, env, ctx, true);
+    if (request.method === 'POST' && url.pathname === '/oauth/revoke') return handleOauthRevoke(request, env);
+    if (request.method === 'GET' && url.pathname === '/health/live') return Response.json({ status: 'live' }, { headers: API_HEADERS });
+    if (request.method === 'GET' && url.pathname === '/health/ready') return handleReady(env);
+    if (request.method === 'GET' && url.pathname === '/.well-known/oauth-authorization-server') {
+      return Response.json(
+        {
+          issuer: url.origin,
+          token_endpoint: `${url.origin}/oauth/token`,
+          revocation_endpoint: `${url.origin}/oauth/revoke`,
+          grant_types_supported: [TOKEN_EXCHANGE_GRANT],
+          token_endpoint_auth_methods_supported: ['none'],
+          revocation_endpoint_auth_methods_supported: ['none']
+        },
+        { headers: { ...API_HEADERS, 'Cache-Control': 'public, max-age=300' } }
+      );
+    }
     if (request.method === 'POST' && url.pathname === '/revoke') return handleRevoke(request, env, ctx);
     throw new HttpError(404, 'not_found');
   }
@@ -596,6 +734,10 @@ export function createWorker(rawPolicy) {
         if (!known) console.error('unhandled', e?.message);
         log({ evt: 'deny', reason: known ? e.code : 'internal_error', ray: request.headers.get('cf-ray') });
         if (known && ctx.claims && env.DB) await recordDenial(env, request, ctx, e);
+        if (known && new URL(request.url).pathname.startsWith('/oauth/')) {
+          const o = oauthError(e);
+          return Response.json(o.body, { status: o.status, headers: API_HEADERS });
+        }
         return Response.json({ error: known ? e.code : 'internal_error' }, { status: known ? e.status : 500, headers: API_HEADERS });
       }
     }

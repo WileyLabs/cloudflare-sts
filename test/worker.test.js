@@ -50,6 +50,9 @@ globalThis.fetch = async (url, init) => {
     const found = zoneMap[new URL(url).searchParams.get('name')];
     return json({ success: true, result: found ? [{ id: found }] : [] });
   }
+  if (url.endsWith('/tokens/verify')) {
+    return init.headers.Authorization === 'Bearer live-token' ? json({ success: true, result: { id: good.id, status: 'active' } }) : json({ success: false, errors: [{ code: 1000 }] }, 401);
+  }
   if (url.endsWith('/permission_groups')) return cfMode === 'groups_fail' ? json({ success: false, errors: [] }, 500) : json({ success: true, result: groupsResult });
   if (url.endsWith(`/tokens/${good.id}`)) {
     if (init?.method === 'DELETE') return cfMode === 'delete_fail' ? json({ success: false, errors: [] }, 500) : json({ success: true, result: { id: good.id } });
@@ -527,4 +530,82 @@ test('cleanup trend: counters only; run records one hourly upsert', async () => 
     await w.cleanupExpired({ CF_ACCOUNT_ID: 'a'.repeat(32), CF_PARENT_TOKEN: { get: async () => 'p' }, DB: db });
   } finally { globalThis.fetch = saved; }
   assert.equal(seen.filter((q) => /INSERT INTO cleanup_stats/.test(q)).length, 1);
+});
+
+const GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+const form = (o) => new URLSearchParams(o).toString();
+const FORM = { 'content-type': 'application/x-www-form-urlencoded' };
+
+test('RFC 8693 /oauth/token exchanges a subject_token for an access token', async () => {
+  const w = setup();
+  const r = await status(call(w, null, { path: '/oauth/token', headers: FORM, body: form({ grant_type: GRANT, subject_token: await jwt(), subject_token_type: 'urn:ietf:params:oauth:token-type:jwt', expires_in: '120' }) }), 200);
+  const b = await r.json();
+  assert.equal(b.access_token, 'secret-value');
+  assert.equal(b.issued_token_type, 'urn:ietf:params:oauth:token-type:access_token');
+  assert.equal(b.token_type, 'Bearer');
+  assert.equal(b.rule, 'terraform-cf-main-dns');
+  assert.equal(typeof b.expires_in, 'number');
+});
+
+test('RFC 8693 /oauth/token rejects bad requests and replays', async () => {
+  const w = setup();
+  const e = env();
+  const t = await jwt();
+  const post = (o, headers = FORM) => call(w, null, { e, path: '/oauth/token', headers, body: typeof o === 'string' ? o : form(o) });
+  await status(post({ grant_type: 'client_credentials', subject_token: t }), 400, 'unsupported_grant_type');
+  await status(post({ grant_type: GRANT }), 400, 'invalid_request');
+  await status(post({ grant_type: GRANT, subject_token: t, extra: '1' }), 400, 'invalid_request');
+  await status(post({ grant_type: GRANT, subject_token: t, subject_token_type: 'urn:ietf:params:oauth:token-type:saml2' }), 400, 'invalid_request');
+  await status(post({ grant_type: GRANT, subject_token: t, expires_in: 'abc' }), 400, 'invalid_request');
+  await status(post({ grant_type: GRANT, subject_token: t }, { 'content-type': 'application/json' }), 400, 'invalid_request');
+  const body = async (p, code) => {
+    const r = await p;
+    assert.equal(r.status, code);
+    return r.json();
+  };
+  assert.deepEqual(await body(post({ grant_type: GRANT, subject_token: 'garbage' }), 400), { error: 'invalid_grant', error_description: 'token_invalid' });
+  await status(post({ grant_type: GRANT, subject_token: t }), 200);
+  assert.deepEqual(await body(post({ grant_type: GRANT, subject_token: t }), 400), { error: 'invalid_grant', error_description: 'token_replayed' });
+});
+
+test('RFC 8693 /oauth/token: scope is comma-separated (permission names contain spaces)', async () => {
+  const w = setup();
+  const post = async (scope) => call(w, null, { e: env(), path: '/oauth/token', headers: FORM, body: form({ grant_type: GRANT, subject_token: await demoJwt(), scope }) });
+  await status(post('DNS Read'), 200);
+  assert.deepEqual(sentPolicies(), [{ effect: 'allow', resources: { [`${ZONE}.${'e'.repeat(32)}`]: '*' }, permission_groups: [{ id: 'b'.repeat(32) }] }]);
+  cfCalls.length = 0;
+  const denied = await status(post('DNS Read, Zone Write'), 400, 'invalid_scope');
+  assert.equal(cfCalls.filter((c) => c.init?.method === 'POST').length, 0);
+  assert.equal(denied.status, 400);
+});
+
+test('/oauth/revoke (RFC 7009): token holder revokes an sts token; everything else is a silent 200', async () => {
+  const w = setup();
+  const e = env();
+  const rev = (body, over = {}) => call(w, null, { e, path: '/oauth/revoke', headers: FORM, body: form(body), ...over });
+  tokenInfo = { id: good.id, name: 'sts/terraform-cf-main-dns/0123456789ab/1700000000000' };
+  const r = await status(rev({ token: 'live-token', token_type_hint: 'access_token' }), 200);
+  assert.equal(await r.text(), '');
+  assert.equal(cfCalls.filter((c) => c.init?.method === 'DELETE').length, 1);
+  assert.equal(e.DB.updates[0][1][1], good.id);
+
+  cfCalls.length = 0;
+  await status(rev({ token: 'unknown-token' }), 200);
+  tokenInfo = { id: good.id, name: 'parent-or-manual-token' };
+  await status(rev({ token: 'live-token' }), 200);
+  assert.equal(cfCalls.filter((c) => c.init?.method === 'DELETE').length, 0);
+
+  await status(rev({}), 400, 'invalid_request');
+  await status(rev({ token: 'live-token', token_type_hint: 'refresh_token' }), 400, 'invalid_request');
+  await status(call(w, null, { path: '/oauth/revoke', headers: { 'content-type': 'application/json' }, body: '{}' }), 400, 'invalid_request');
+});
+
+test('health and RFC 8414 metadata endpoints', async () => {
+  const w = setup();
+  await status(call(w, null, { method: 'GET', path: '/health/live' }), 200);
+  await status(call(w, null, { method: 'GET', path: '/health/ready' }), 200);
+  await status(call(w, null, { method: 'GET', path: '/health/ready', e: env({ CF_PARENT_TOKEN: { get: async () => { throw new Error('x'); } } }) }), 503, 'unready');
+  const m = await (await status(call(w, null, { method: 'GET', path: '/.well-known/oauth-authorization-server' }), 200)).json();
+  assert.equal(m.token_endpoint, 'https://x/oauth/token');
+  assert.equal(m.revocation_endpoint, 'https://x/oauth/revoke');
 });

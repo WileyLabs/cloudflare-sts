@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `POST /oauth/token`: RFC 8693 token exchange (form-encoded `subject_token` → access token), same verification, policy matching, replay protection and audit as `/token`. `scope` is comma-separated (permission names contain spaces); errors follow RFC 6749 §5.2 (`invalid_grant`, `invalid_scope`, `invalid_request`).
+- `POST /oauth/revoke`: RFC 7009 revocation by token holder (only `sts/*` tokens are deleted; always `200`).
+- `GET /health/live`, `GET /health/ready` and RFC 8414 metadata at `/.well-known/oauth-authorization-server`.
+- README note on the parent-token blast radius.
 - Example Terraform for the `gcp` issuer under `infra/gcp/issuer-usecase/` (service account, GitHub Actions and optional SPIFFE Workload Identity Federation).
 - Example SPIRE configuration for the `spiffe` issuer under `infra/spiffe/issuer-usecase/` (OIDC discovery, `jwt_issuer`, registration entry).
 
